@@ -253,7 +253,7 @@ def mSNE(X = np.array([[]]), no_dims = 2, initial_dims = 50, perplexity = 30.0, 
     dim = X.shape
     M = dim[0]
     # Make sure each data-set has the same axis=0 dimension
-    Xtemp = X[1]
+    Xtemp = X[0]  # first view sets the sample count (works for M >= 1)
     XsTemp = np.array(Xtemp, dtype=object)
     baselineDim = XsTemp.shape[0]
     for view in range(M):
@@ -266,53 +266,35 @@ def mSNE(X = np.array([[]]), no_dims = 2, initial_dims = 50, perplexity = 30.0, 
 
 
     Xpca = multiPCA(X, initial_dims).real
-    a = [(0,0),(0,0), (0,0)]
-    b = [(0,0),(0,0)]
-    c = [(0,0),(0,0)]
-    d = [(0,0),(0,0)]
-    e = [(0,0),(0,0)]
-    f = [(0,0),(0,0)]
-    g = [(0,0),(0,0)]
-    if M==2:
-        Xi = np.array([a,b], dtype=object)
-    elif M ==3:
-        Xi = np.array([a,b,c], dtype=object)
-    elif M ==4:
-        Xi = np.array([a,b,c,d], dtype=object)
-    elif M ==5:
-        Xi = np.array([a,b,c,d,e], dtype=object)
-    elif M ==6:
-        Xi = np.array([a,b,c,d,e,f], dtype=object)
-    elif M ==7:
-        Xi = np.array([a,b,c,d,e,f,g], dtype=object)
-    Y = np.random.randn(baselineDim, no_dims)
-    dY =  np.zeros((baselineDim, no_dims))
-    iY = np.zeros((baselineDim, no_dims))
-    gains = np.zeros((baselineDim, no_dims))
-    Ptemp = np.zeros((baselineDim, baselineDim))
-    P = Xi
-    # Compute p-values
+    # m-SNE (Xie 2011): fuse views as a learned convex combination sum_m alpha_m P^m.
+    n = baselineDim
+    Y = np.random.randn(n, no_dims)
+    dY = np.zeros((n, no_dims))
+    iY = np.zeros((n, no_dims))
+    gains = np.ones((n, no_dims))
+
+    # Per-view joints: symmetric, normalised, un-exaggerated (exaggeration applied as a scalar below).
+    P_views = []
     for view in range(M):
-        XsetTemp = Xpca[view]
-        Xset = np.array(XsetTemp)
-        (nI, dI) = Xset.shape
-        # Compute p-values for each data-set
-        PtempOut = x2p(Xset, 1e-5, perplexity)
-        (d1,d2) = PtempOut.shape
-        k = np.argwhere(np.isnan(PtempOut))
-        (kDim1, kDim2) = k.shape
-        for i in range(kDim1):
-            d1 = k[i][0]
-            d2 = k[i][1]
-            PtempOut[d1][d2] = 0
-        PtempOut = PtempOut + np.transpose(PtempOut)
-        PtempOut = PtempOut / np.sum(PtempOut)
-        PtempOut = PtempOut * 4.          # early exaggeration
-        PtempOut = np.maximum(PtempOut, 1e-12)
-        Ptemp = PtempOut + Ptemp
-        n = nI
-    P = Ptemp
-   # Run iterations
+        Xset = np.array(Xpca[view])
+        Ptemp = x2p(Xset, 1e-5, perplexity)
+        Ptemp[np.isnan(Ptemp)] = 0
+        Ptemp = Ptemp + np.transpose(Ptemp)
+        Ptemp = Ptemp / np.sum(Ptemp)
+        Ptemp = np.maximum(Ptemp, 1e-12)
+        P_views.append(Ptemp)
+    P_stack = np.array(P_views)  # (M, n, n)
+
+    # Simplex weights, learned by exponentiated gradient on the Xie objective
+    # sum_ij p_mix log(p_mix / q) + lambda ||alpha||^2 (l2 penalty lambda = 5).
+    alpha = np.ones(M) / M
+    msne_lambda = 5.0
+    msne_step = 0.05
+    msne_every = 10
+    msne_inner = 10
+
+    exaggeration = 4.
+    # Run iterations
     for iter in range(max_iter):
 
         # Compute pairwise affinities
@@ -322,6 +304,22 @@ def mSNE(X = np.array([[]]), no_dims = 2, initial_dims = 50, perplexity = 30.0, 
         num[range(n), range(n)] = 0.
         Q = num / np.sum(num)
         Q = np.maximum(Q, 1e-12)
+
+        if M > 1 and iter % msne_every == 0:
+            for _ in range(msne_inner):
+                Pmix = np.tensordot(alpha, P_stack, axes=([0], [0]))
+                coeff = 1. + np.log(Pmix / Q)
+                grad = np.tensordot(P_stack, coeff, axes=([1, 2], [0, 1]))
+                grad = grad + 2. * msne_lambda * alpha
+                alpha = alpha * np.exp(-msne_step * grad)
+                s = np.sum(alpha)
+                if not np.isfinite(s) or s <= 0.:
+                    alpha = np.ones(M) / M
+                    break
+                alpha = alpha / s
+
+        Pmix = np.tensordot(alpha, P_stack, axes=([0], [0]))
+        P = exaggeration * Pmix
 
         # Compute gradient
         PQ = P - Q
@@ -342,12 +340,14 @@ def mSNE(X = np.array([[]]), no_dims = 2, initial_dims = 50, perplexity = 30.0, 
 
         # Compute current value of cost function
         if (iter + 1) % 10 == 0:
-            C = np.sum(P * np.log(P / Q))
+            C = np.sum(Pmix * np.log(Pmix / Q))
             print("Iteration %d: error is %f" % (iter + 1, C))
+            print("Iteration %d: weights = [%s]" % (
+                iter + 1, ", ".join("%.4f" % w for w in alpha)))
 
         # Stop lying about P-values
         if iter == 100:
-            P = P / 4.
+            exaggeration = 1.
 
     # Return solution
     return Y

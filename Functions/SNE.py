@@ -379,7 +379,7 @@ def multi_SNE(X = np.array([[]]), no_dims = 2, initial_dims = 50, perplexity = 3
     dim = X.shape
     M = dim[0]
     # Make sure each data-set has the same axis=0 dimension
-    Xtemp = X[1]
+    Xtemp = X[0]  # first view sets the sample count (works for M >= 1)
     XsTemp = np.array(Xtemp, dtype=object)
     baselineDim = XsTemp.shape[0]
     for set in range(M):
@@ -392,71 +392,55 @@ def multi_SNE(X = np.array([[]]), no_dims = 2, initial_dims = 50, perplexity = 3
 
 
     Xpca = multiPCA(X, initial_dims).real
-    a = [(0,0),(0,0), (0,0)]
-    b = [(0,0),(0,0)]
-    c = [(0,0),(0,0)]
-    d = [(0,0),(0,0)]
-    e = [(0,0),(0,0)]
-    f = [(0,0),(0,0)]
-    g = [(0,0),(0,0)]
-    if M==2:
-        Xi = np.array([a,b], dtype=object)
-    elif M ==3:
-        Xi = np.array([a,b,c], dtype=object)
-    elif M ==4:
-        Xi = np.array([a,b,c,d], dtype=object)
-    elif M ==5:
-        Xi = np.array([a,b,c,d,e], dtype=object)
-    elif M ==6:
-        Xi = np.array([a,b,c,d,e,f], dtype=object)
-    elif M ==7:
-        Xi = np.array([a,b,c,d,e,f,g], dtype=object)
-    Y = np.random.randn(baselineDim, no_dims)
-    dY =  np.zeros((baselineDim, no_dims))
-    iY = np.zeros((baselineDim, no_dims))
-    gains = np.zeros((baselineDim, no_dims))
-    P = Xi
-    # Compute p-values
+    # multi-SNE (Rodosthenous 4.5.1): shared Q, per-view P^m, gradient is the
+    # simplex-weighted mean over views.
+    n = baselineDim
+    Y = np.random.randn(n, no_dims)
+    dY = np.zeros((n, no_dims))
+    iY = np.zeros((n, no_dims))
+    gains = np.ones((n, no_dims))
+
+    # Per-view joints: symmetric, normalised, un-exaggerated (exaggeration applied as a scalar).
+    P_views = []
     for set in range(M):
-        XsetTemp = Xpca[set]
-        Xset = np.array(XsetTemp)
-        (nI, dI) = Xset.shape
-        # Compute p-values for each data-set
+        Xset = np.array(Xpca[set])
         Ptemp = x2p(Xset, 1e-5, perplexity)
-        (d1,d2) = Ptemp.shape
-        k = np.argwhere(np.isnan(Ptemp))
-        (kDim1, kDim2) = k.shape
-        for i in range(kDim1):
-            d1 = k[i][0]
-            d2 = k[i][1]
-            Ptemp[d1][d2] = 0
+        Ptemp[np.isnan(Ptemp)] = 0
         Ptemp = Ptemp + np.transpose(Ptemp)
         Ptemp = Ptemp / np.sum(Ptemp)
-        Ptemp = Ptemp * 4.          # early exaggeration
         Ptemp = np.maximum(Ptemp, 1e-12)
-        P[set] = Ptemp
+        P_views.append(Ptemp)
 
+    # Simplex weights, updated each epoch by w_m = 1 - k_m / sum_i k_i with
+    # k_m = KL(P^m || Q) (lower-divergence views get more weight).
+    w = np.ones(M) / M
+
+    exaggeration = 4.
     ## Run iterations
     for iter in range(max_iter):
-        sum_Y = np.sum(np.square(Y),1) # Sum of columns squared element-wise
-        num = -2. * np.dot(Y, Y.T) # matrix multiplication
+        sum_Y = np.sum(np.square(Y), 1)
+        num = -2. * np.dot(Y, Y.T)
         num = 1. / (1. + np.add(np.add(num, sum_Y).T, sum_Y))
-        num[range(baselineDim), range(baselineDim)] = 0.
+        num[range(n), range(n)] = 0.
         Q = num / np.sum(num)
         Q = np.maximum(Q, 1e-12)
-        # For each data-set
+
+        # Per-view KL against the shared Q, then the multi-SNE weight update.
+        kl = np.array([np.sum(P_views[s] * np.log(P_views[s] / Q))
+                       for s in range(M)])
+        ksum = np.sum(kl)
+        if M > 1 and np.isfinite(ksum) and ksum > 0.:
+            w = np.maximum(1. - kl / ksum, 0.)
+            wsum = np.sum(w)
+            w = w / wsum if (np.isfinite(wsum) and wsum > 0.) else np.ones(M) / M
+
+        # Gradient: simplex-weighted mean sum_m w_m * grad_m.
+        dY[:] = 0.
         for set in range(M):
-            # Compute pairwise affinities
-            # Compute gradient
-            Ptemp = P[set]
-            Pset = np.array(Ptemp)
-            PQ = Pset - Q
-            if set == 0:
-                for i in range(baselineDim):
-                    dY[i, :] = np.sum(np.tile(PQ[:,i] * num[:,i], (no_dims, 1)).T * (Y[i,:] - Y), 0)
-            else:
-                for i in range(baselineDim):
-                    dY[i, :] = dY[i,:] + np.sum(np.tile(PQ[:,i] * num[:,i], (no_dims, 1)).T * (Y[i,:] - Y), 0)
+            PQ = exaggeration * P_views[set] - Q
+            for i in range(n):
+                dY[i, :] = dY[i, :] + w[set] * np.sum(
+                    np.tile(PQ[:, i] * num[:, i], (no_dims, 1)).T * (Y[i, :] - Y), 0)
 
         # Perform the update
         if iter < 20:
@@ -469,22 +453,18 @@ def multi_SNE(X = np.array([[]]), no_dims = 2, initial_dims = 50, perplexity = 3
         gains[gains < min_gain] = min_gain
         iY = momentum * iY - eta * (gains * dY)
         Y = Y + iY
-        Y = Y - np.tile(np.mean(Y,0), (baselineDim,1))
+        Y = Y - np.tile(np.mean(Y, 0), (n, 1))
 
-        # Compute curent values of cost functions
+        # Compute current values of cost functions
+        if (iter + 1) % 10 == 0:
+            for set in range(M):
+                print("Iteration %d: error is %f" % (iter + 1, kl[set]))
+            print("Iteration %d: weights = [%s]" % (
+                iter + 1, ", ".join("%.4f" % x for x in w)))
 
-
-
-        # Stop lying about P-Values
-        for set in range(M):
-            PsetTemp = P[set]
-            Pset = np.array(PsetTemp)
-            if (iter + 1) % 10 ==0:
-                C = np.sum(Pset * np.log(Pset / Q))
-                print("Iteration %d: error is %f" % (iter + 1, C))
-            if iter == 100:
-                Pset = Pset / 4.
-                P[set] = Pset
+        # Stop lying about P-values
+        if iter == 100:
+            exaggeration = 1.
 
     # Return solution
     return Y
